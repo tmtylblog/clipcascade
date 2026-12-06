@@ -38,6 +38,24 @@ def _open_clipboard(attempts=10, delay=0.05):
             time.sleep(delay)
 
 
+def _read_trusted_text_now():
+    """Text owned by a trusted program (Aqua Voice), read immediately; else None."""
+    try:
+        _open_clipboard()
+    except Exception:
+        return None
+    try:
+        if not is_trusted_windows_owner(windows_clipboard_owner_path(), os.environ.get("LOCALAPPDATA")):
+            return None
+        if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+            return None
+        return win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+    except Exception:
+        return None
+    finally:
+        win32clipboard.CloseClipboard()
+
+
 def _get_clipboard_content(enable_image_monitoring=False, enable_file_monitoring=False):
     """
     Get the content of the clipboard.
@@ -53,6 +71,12 @@ def _get_clipboard_content(enable_image_monitoring=False, enable_file_monitoring
     Files:
         CF_HDROP -> (file_path1, file_path2, ...)
     """
+    # Fleet patch: Aqua Voice puts the user's previous clipboard back well under a second
+    # after a dictation, so a dictation is read at once, before the usual settle delay.
+    trusted = _read_trusted_text_now()
+    if trusted is not None:
+        return ("text", trusted)
+
     # sleep 0.5 to avoid clipboard not ready for read
     time.sleep(0.5)
     clipboard_type = None
