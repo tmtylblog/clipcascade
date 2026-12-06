@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from clipboard import private_clipboard as pc  # noqa: E402
 from clipboard.private_clipboard import (  # noqa: E402
     LINUX_PASSWORD_HINT_TARGET,
     WIN_CLOUD_FORMAT,
@@ -79,6 +80,32 @@ class LinuxDecisionTest(unittest.TestCase):
             raise OSError("owner went away")
 
         self.assertTrue(is_private_linux(targets, boom))
+
+
+class TrustedOwnerTest(unittest.TestCase):
+    """Aqua Voice dictations sync even though Aqua marks them private (Freddie, 2026-12-06)."""
+
+    LAD = r"C:\Users\fredd\AppData\Local"
+    AQUA = r"C:\Users\fredd\AppData\Local\aqua-voice\app-0.22.38\resources\resources\win-x64\AquaWindowsBridge.exe"
+
+    def test_aqua_bridge_in_profile_is_trusted(self):
+        self.assertTrue(pc.is_trusted_windows_owner(self.AQUA, self.LAD))
+
+    def test_case_insensitive(self):
+        self.assertTrue(pc.is_trusted_windows_owner(self.AQUA.upper(), self.LAD.lower()))
+
+    def test_same_name_elsewhere_is_not_trusted(self):
+        self.assertFalse(pc.is_trusted_windows_owner(r"C:\Temp\aqua-voice\AquaWindowsBridge.exe", self.LAD))
+        self.assertFalse(pc.is_trusted_windows_owner(
+            r"C:\Users\fredd\AppData\Local\aqua-voice-evil\AquaWindowsBridge.exe", self.LAD))
+
+    def test_other_programs_are_not_trusted(self):
+        self.assertFalse(pc.is_trusted_windows_owner(r"C:\Users\fredd\AppData\Local\1Password\app\8\1Password.exe", self.LAD))
+        self.assertFalse(pc.is_trusted_windows_owner(r"C:\Users\fredd\AppData\Local\aqua-voice\Update.exe", self.LAD))
+
+    def test_unknown_owner_is_not_trusted(self):
+        self.assertFalse(pc.is_trusted_windows_owner(None, self.LAD))
+        self.assertFalse(pc.is_trusted_windows_owner(self.AQUA, None))
 
 
 if __name__ == "__main__":
