@@ -10,6 +10,7 @@ from PIL import ImageGrab
 
 import os
 
+from clipboard import paste_guard
 from clipboard.private_clipboard import (
     is_private_windows,
     is_trusted_windows_owner,
@@ -49,7 +50,9 @@ def _read_trusted_text_now():
             return None
         if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
             return None
-        return win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+        text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+        paste_guard.note_aqua_text(ctypes.windll.user32.GetClipboardSequenceNumber())
+        return text
     except Exception:
         return None
     finally:
@@ -196,6 +199,7 @@ def _start(enable_image_monitoring=False, enable_file_monitoring=False):
             daemon=True,
         )
         _clipboard_thread.start()
+        paste_guard.start()  # fleet patch: Moonlight + Aqua Voice, see paste_guard.py
 
 
 def stop():
