@@ -1,3 +1,4 @@
+import os
 import json
 import logging
 import time
@@ -35,6 +36,17 @@ if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
     from cli.tray import TaskbarPanel
 else:
     from gui.tray import TaskbarPanel
+
+
+def _paste_guard_sent():
+    """Fleet patch: tell the Windows Moonlight paste guard a text send finished."""
+    if os.name == "nt":
+        try:
+            from clipboard import paste_guard
+            paste_guard.notify_sent()
+        except Exception:
+            logging.debug("paste guard notify failed", exc_info=True)
+
 
 class P2PManager(ReconnectMixin, WSInterface):
     def __init__(self, config: Config, is_login_phase=True):
@@ -920,6 +932,8 @@ class P2PManager(ReconnectMixin, WSInterface):
             check_current()
             if payload_hash == self.clipboard_manager.previous_clipboard_hash:
                 logging.info("P2P %s %s: skipped duplicate clipboard content", payload_type, transfer_id)
+                if payload_type == "text":
+                    _paste_guard_sent()  # peers already have it
                 return
             self.reset_receiving_fragments()
 
@@ -1002,6 +1016,8 @@ class P2PManager(ReconnectMixin, WSInterface):
                 return
             check_current()
             self.clipboard_manager.previous_clipboard_hash = payload_hash
+            if payload_type == "text":
+                _paste_guard_sent()
             if payload_type == "image":
                 logging.info("P2P image %s: sent to %s peer(s)", transfer_id, completed)
         except TransferSuperseded:
