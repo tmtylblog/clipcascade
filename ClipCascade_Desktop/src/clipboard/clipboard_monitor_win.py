@@ -8,11 +8,30 @@ import ctypes
 import time
 from PIL import ImageGrab
 
+from clipboard.private_clipboard import (
+    is_private_windows,
+    log_skip,
+    read_windows_private_formats,
+)
+
 
 _clipboard_thread = None
 _hwnd = None  # Store the window handle
 _callback_update = None
 _block_image_once = False
+
+
+def _open_clipboard(attempts=10, delay=0.05):
+    """OpenClipboard, retrying briefly while another app (clipboard history, a password
+    manager) holds it. Raises if it stays locked; nothing is sent then."""
+    for attempt in range(attempts):
+        try:
+            win32clipboard.OpenClipboard()
+            return
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
 
 
 def _get_clipboard_content(enable_image_monitoring=False, enable_file_monitoring=False):
@@ -34,31 +53,49 @@ def _get_clipboard_content(enable_image_monitoring=False, enable_file_monitoring
     time.sleep(0.5)
     clipboard_type = None
     clipboard_content = None
+    read_image = False
+    # Fleet patch: remember the clipboard generation so the private-marker check and the
+    # content read are known to refer to the same copy (see the check at the end).
+    sequence = ctypes.windll.user32.GetClipboardSequenceNumber()
 
-    if (
-        enable_image_monitoring
-        and win32clipboard.IsClipboardFormatAvailable(win32con.CF_BITMAP)
-        and not (enable_file_monitoring and win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP))
-    ):
+    _open_clipboard()
+    try:
+        # Fleet patch: never send content a password manager marked as private.
+        markers = read_windows_private_formats()
+        if is_private_windows(markers):
+            log_skip(markers)
+            return (None, None)
+
+        if (
+            enable_image_monitoring
+            and win32clipboard.IsClipboardFormatAvailable(win32con.CF_BITMAP)
+            and not (enable_file_monitoring and win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP))
+        ):
+            read_image = True
+        elif enable_file_monitoring and win32clipboard.IsClipboardFormatAvailable(
+            win32con.CF_HDROP
+        ):
+            clipboard_type = "files"
+            clipboard_content = win32clipboard.GetClipboardData(win32con.CF_HDROP)
+        elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+            clipboard_type = "text"
+            clipboard_content = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+        elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_TEXT):
+            clipboard_type = "text"
+            # CF_TEXT uses the active Windows ANSI code page, not UTF-8.
+            clipboard_content = win32clipboard.GetClipboardData(win32con.CF_TEXT).decode("mbcs")
+    finally:
+        win32clipboard.CloseClipboard()
+
+    if read_image:
         clipboard_type = "image"
         clipboard_content = ImageGrab.grabclipboard()
-    else:
-        win32clipboard.OpenClipboard()
-        try:
-            if enable_file_monitoring and win32clipboard.IsClipboardFormatAvailable(
-                win32con.CF_HDROP
-            ):
-                clipboard_type = "files"
-                clipboard_content = win32clipboard.GetClipboardData(win32con.CF_HDROP)
-            elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                clipboard_type = "text"
-                clipboard_content = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-            elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_TEXT):
-                clipboard_type = "text"
-                # CF_TEXT uses the active Windows ANSI code page, not UTF-8.
-                clipboard_content = win32clipboard.GetClipboardData(win32con.CF_TEXT).decode("mbcs")
-        finally:
-            win32clipboard.CloseClipboard()
+
+    if ctypes.windll.user32.GetClipboardSequenceNumber() != sequence:
+        # The clipboard changed while it was read, so the content may belong to a newer
+        # copy than the one checked above. Drop it; that newer copy raises its own
+        # WM_CLIPBOARDUPDATE and is checked and read then.
+        return (None, None)
 
     return (clipboard_type, clipboard_content)
 
