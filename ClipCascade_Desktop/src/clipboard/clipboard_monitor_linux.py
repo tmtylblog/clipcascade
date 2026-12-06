@@ -480,7 +480,13 @@ def _gtk_clipboard_is_private(clipboard) -> bool:
 
 def is_x_clipboard_owner():
     # Check if the X clipboard is owned by the current user
-    return execute_command("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o")[0]
+    success, error = execute_command("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o")
+    if success:
+        return True
+    # Fleet patch: an empty clipboard also fails this check. Falling back to wl-clipboard then makes
+    # GNOME (no data-control protocol) open a hidden window on every poll, so only fall back when
+    # the X display itself is unreachable.
+    return "open display" not in error
 
 
 def _start_clipboard_polling(enable_image_monitoring, enable_file_monitoring):

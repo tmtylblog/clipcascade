@@ -143,5 +143,22 @@ class LinuxMonitorTest(unittest.TestCase):
         self.assertEqual(sent, ["hello", "visible"])
 
 
+class XclipOwnerTest(unittest.TestCase):
+    """An empty clipboard must keep xclip mode; only an unreachable X display falls back to wl-clipboard."""
+
+    def check(self, result):
+        with mock.patch.object(monitor, "execute_command", return_value=result):
+            return monitor.is_x_clipboard_owner()
+
+    def test_clipboard_has_content(self):
+        self.assertTrue(self.check((True, b"TARGETS\nUTF8_STRING")))
+
+    def test_empty_clipboard_stays_on_xclip(self):
+        self.assertTrue(self.check((False, "Error: target TARGETS not available\n")))
+
+    def test_no_x_display_falls_back(self):
+        self.assertFalse(self.check((False, "Error: Can't open display: :9\n")))
+
+
 if __name__ == "__main__":
     unittest.main()
