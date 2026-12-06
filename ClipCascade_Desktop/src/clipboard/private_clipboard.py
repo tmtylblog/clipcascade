@@ -8,6 +8,11 @@ Windows markers (documented by Microsoft, set by 1Password, KeePass, Bitwarden, 
   * "ExcludeClipboardContentFromMonitorProcessing": present at all -> private
   * "CanIncludeInClipboardHistory": DWORD 0 -> private
   * "CanUploadToCloudClipboard":    DWORD 0 -> private
+Trusted sources (Freddie, 2026-12-06): Aqua Voice marks every dictation with
+"ExcludeClipboardContentFromMonitorProcessing", but dictations must sync. Content whose
+clipboard owner is Aqua's own bridge program, installed in the user's profile, is not
+treated as private. Aqua puts the previous clipboard back about a second later; that
+restore has no owner and keeps the marker, so it stays local as before.
 Linux marker (KDE convention, set by 1Password for Linux, KeePassXC, ...):
   * target "x-kde-passwordManagerHint" with value "secret" -> private
 
@@ -26,6 +31,52 @@ LINUX_PASSWORD_HINT_TARGET = "x-kde-passwordManagerHint"
 SKIP_LOG_MESSAGE = "skipped private clipboard content"
 
 _MISSING = object()
+
+
+# (exe name, folder under %LOCALAPPDATA% it must live in), compared case-insensitively.
+TRUSTED_WINDOWS_OWNERS = (("aquawindowsbridge.exe", "aqua-voice"),)
+
+
+def is_trusted_windows_owner(owner_path, local_appdata) -> bool:
+    """True if the clipboard owner is a trusted program (see TRUSTED_WINDOWS_OWNERS).
+    The full path must sit inside the named folder under the user's %LOCALAPPDATA%, so
+    another program with the same file name elsewhere is not trusted."""
+    import ntpath
+
+    if not owner_path or not local_appdata:
+        return False
+    path = ntpath.normcase(ntpath.normpath(owner_path))
+    for exe, folder in TRUSTED_WINDOWS_OWNERS:
+        root = ntpath.normcase(ntpath.normpath(ntpath.join(local_appdata, folder))) + "\\"
+        if ntpath.basename(path) == exe and path.startswith(root):
+            return True
+    return False
+
+
+def windows_clipboard_owner_path():
+    """Full path of the program that owns the clipboard now, or None if unknown."""
+    import ctypes
+    import ctypes.wintypes as w
+
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.GetClipboardOwner.restype = w.HWND
+    kernel32.OpenProcess.restype = w.HANDLE
+    hwnd = user32.GetClipboardOwner()
+    if not hwnd:
+        return None
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = w.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return buf.value
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _dword_is_zero(data) -> bool:
