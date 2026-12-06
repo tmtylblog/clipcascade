@@ -5,6 +5,11 @@ import threading
 import time
 
 from core.constants import *
+from clipboard.private_clipboard import (
+    LINUX_PASSWORD_HINT_TARGET,
+    is_private_linux,
+    log_skip,
+)
 
 _callback_update = None
 _clipboard_thread = None
@@ -20,6 +25,11 @@ def _on_clipboard_changed(
     clipboard, event=None, enable_image_monitoring=False, enable_file_monitoring=False
 ):
     global _block_image_once
+
+    # Fleet patch: never send content a password manager marked as private.
+    if _gtk_clipboard_is_private(clipboard):
+        log_skip()
+        return
 
     # Files
     if enable_file_monitoring:
@@ -60,6 +70,7 @@ def _monitor_x_wl_clipboard(
     global _block_image_once
     last_error = None
     previous_clipboard: str | bytes | None = None
+    skipped_private = False
     ignore_patterns = [
         r"target .+ not available",  # xclip pattern
         r"no suitable type of content copied",  # wl-clipboard pattern
@@ -91,6 +102,17 @@ def _monitor_x_wl_clipboard(
         mime_list = mime_list.decode("utf-8")
         mime_list = mime_list.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         mime_list = [m.strip() for m in mime_list if len(m.strip()) > 0]
+
+        # Fleet patch: never send content a password manager marked as private.
+        if _clipboard_is_private(x_mode, mime_list):
+            if not skipped_private:
+                log_skip()
+                skipped_private = True
+            previous_clipboard = None  # a later normal copy of the same text is sent
+            time.sleep(timeout)
+            continue
+        skipped_private = False
+
         type_ = convert_mime_to_generic_type(mime_list, enable_image_monitoring, enable_file_monitoring)
         image_mime = "image/png" if "image/png" in mime_list else next((m for m in mime_list if m.startswith("image/")), None)
         text_mime = next((m for m in TEXT_MIMES if m in mime_list), None)
@@ -108,7 +130,7 @@ def _monitor_x_wl_clipboard(
                 if len(text) > 0 and text != previous_clipboard:
                     previous_clipboard = text
                     if _callback_update:
-                        _callback_update("text", text)
+                        _deliver(x_mode, "text", text)
             else:
                 error_msg = f"Failed to retrieve text content from clipboard. {text}"
                 if error_msg != last_error:
@@ -136,7 +158,7 @@ def _monitor_x_wl_clipboard(
                 if image != previous_clipboard:
                     previous_clipboard = image
                     if _callback_update and not _block_image_once:
-                        _callback_update("image", image)
+                        _deliver(x_mode, "image", image)
                     else:
                         _block_image_once = False
             else:
@@ -171,7 +193,7 @@ def _monitor_x_wl_clipboard(
                 if files != previous_clipboard:
                     previous_clipboard = files
                     if _callback_update:
-                        _callback_update("files", files)
+                        _deliver(x_mode, "files", files)
             else:
                 error_msg = f"Failed to retrieve files content from clipboard. {files}"
                 if error_msg != last_error:
@@ -193,6 +215,7 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
     Returns True if watch mode ran successfully, False to fall back to polling."""
     global _block_image_once, _wl_watch_proc
 
+    x_mode = False  # wl-paste only
     last_error = None
     previous_clipboard = None
     ignore_patterns = [
@@ -238,6 +261,13 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
             mime_list = mime_output.decode("utf-8")
             mime_list = mime_list.replace("\r\n", "\n").replace("\r", "\n").split("\n")
             mime_list = [m.strip() for m in mime_list if len(m.strip()) > 0]
+
+            # Fleet patch: never send content a password manager marked as private.
+            if _clipboard_is_private(False, mime_list):
+                log_skip()
+                previous_clipboard = None
+                continue
+
             type_ = convert_mime_to_generic_type(mime_list, enable_image_monitoring, enable_file_monitoring)
             image_mime = "image/png" if "image/png" in mime_list else next((m for m in mime_list if m.startswith("image/")), None)
             text_mime = next((m for m in TEXT_MIMES if m in mime_list), None)
@@ -250,7 +280,7 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
                     if len(text) > 0 and text != previous_clipboard:
                         previous_clipboard = text
                         if _callback_update:
-                            _callback_update("text", text)
+                            _deliver(x_mode, "text", text)
                 else:
                     error_msg = (
                         f"Failed to retrieve text content from clipboard. {text}"
@@ -270,7 +300,7 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
                     if image != previous_clipboard:
                         previous_clipboard = image
                         if _callback_update and not _block_image_once:
-                            _callback_update("image", image)
+                            _deliver(x_mode, "image", image)
                         else:
                             _block_image_once = False
                 else:
@@ -299,7 +329,7 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
                     if files != previous_clipboard:
                         previous_clipboard = files
                         if _callback_update:
-                            _callback_update("files", files)
+                            _deliver(x_mode, "files", files)
                 else:
                     error_msg = (
                         f"Failed to retrieve files content from clipboard. {files}"
@@ -380,6 +410,72 @@ def execute_command(*args) -> tuple:
         return (True, output)
     else:  # Failure
         return (False, error.decode())
+
+
+# --- Fleet patch: private (password manager) clipboard content -------------------------
+# Password managers on Linux (1Password, KeePassXC) add the target "x-kde-passwordManagerHint"
+# with the value "secret". Such content is never sent. The local clipboard is not modified.
+
+
+def _parse_targets(raw) -> list:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8", errors="ignore")
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return [t.strip() for t in raw if len(t.strip()) > 0]
+
+
+def _read_password_hint(x_mode: bool):
+    if x_mode:
+        success, value = execute_command(
+            "xclip", "-selection", "clipboard", "-t", LINUX_PASSWORD_HINT_TARGET, "-o"
+        )
+    else:
+        success, value = execute_command("wl-paste", "-t", LINUX_PASSWORD_HINT_TARGET, "-n")
+    return value if success else None
+
+
+def _clipboard_is_private(x_mode: bool, targets=None) -> bool:
+    """True if the current clipboard is marked private. When `targets` is None the targets
+    are listed again; if they cannot be listed, the content is treated as private."""
+    if targets is None:
+        if x_mode:
+            success, raw = execute_command(
+                "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"
+            )
+        else:
+            success, raw = execute_command("wl-paste", "-l")
+        if not success:
+            return True
+        targets = _parse_targets(raw)
+    return is_private_linux(targets, lambda: _read_password_hint(x_mode))
+
+
+def _deliver(x_mode: bool, kind: str, content):
+    """Send content read by the xclip / wl-paste monitors, after checking again that the
+    clipboard was not replaced by private content while it was being read."""
+    if _callback_update is None:
+        return
+    if _clipboard_is_private(x_mode):
+        log_skip()
+        return
+    _callback_update(kind, content)
+
+
+def _gtk_clipboard_is_private(clipboard) -> bool:
+    from gi.repository import Gdk
+
+    ok, atoms = clipboard.wait_for_targets()
+    if not ok:
+        return True  # nothing readable on the clipboard (or owner gone): send nothing
+    targets = [atom.name() for atom in (atoms or [])]
+
+    def read_hint():
+        data = clipboard.wait_for_contents(
+            Gdk.Atom.intern(LINUX_PASSWORD_HINT_TARGET, False)
+        )
+        return data.get_data() if data is not None else None
+
+    return is_private_linux(targets, read_hint)
 
 
 def is_x_clipboard_owner():
